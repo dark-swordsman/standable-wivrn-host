@@ -120,6 +120,10 @@ A healthy start looks like `poses present, starting Standable`, `[DeviceManager]
 | Window keeps logging `xrizer ... Unsupported application type: Overlay` | Harmless: the in-headset overlay isn't supported. |
 | `dlopen failed` / `Init -> ` not 0 in the host log | Standable changed its driver. Check for an update of this repo, or open an issue with the log. |
 
+## Extras (not needed for Standable)
+
+- `extras/slimevr-steam-launch.sh`: Steam launch option for SlimeVR that drops the `--enable-features=Vulkan` flag from SlimeVR's `launch.sh`, for setups (seen on NVIDIA + Wayland) where SlimeVR's window stays white. Set SlimeVR's launch option to `/path/to/standable-wivrn-host/extras/slimevr-steam-launch.sh %command%`. If Steam itself was started from a shell that has `ELECTRON_RUN_AS_NODE` set, prefix it with `env -u ELECTRON_RUN_AS_NODE `. Details in the script.
+
 ## Repository layout
 
 | Path | What |
@@ -128,6 +132,7 @@ A healthy start looks like `poses present, starting Standable`, `[DeviceManager]
 | `proxy/` | `slimevr-wivrn-proxy.py` (WiVRn ↔ SlimeVR proxy) and `slimevr_proxy_standable.py` (the Standable link) |
 | `scripts/` | `standable-host-run.sh` (service entry point), `standable-gui.sh` (settings window), `common.sh` |
 | `systemd/` | unit and menu-entry templates used by `install.sh` |
+| `extras/` | optional, unrelated fixes (SlimeVR launch wrapper) |
 | `tools/` | development helpers: decode proxy captures, replay them through the host offline, list SlimeVR's trackers |
 | `docs/how-it-works.md` | design and findings |
 
