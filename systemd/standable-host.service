@@ -1,0 +1,14 @@
+[Unit]
+Description=Standable driver host (Standable's trackers into WiVRn via slimevr-wivrn-proxy)
+Documentation=file://@REPO@/README.md
+Wants=slimevr-wivrn-proxy.service
+After=slimevr-wivrn-proxy.service
+
+[Service]
+ExecStart=@REPO@/scripts/standable-host-run.sh
+# The host exits when a VR session ends (no poses for IDLE_EXIT s); restart and wait for the next one.
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

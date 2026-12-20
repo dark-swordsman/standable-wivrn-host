@@ -1,0 +1,4 @@
+host/standable-host
+__pycache__/
+*.cap
+*.poses

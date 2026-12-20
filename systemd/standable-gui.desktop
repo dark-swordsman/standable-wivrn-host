@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Standable (WiVRn)
+Comment=Standable's settings window for standable-wivrn-host (needs a VR session running)
+Exec=@REPO@/scripts/standable-gui.sh
+Icon=applications-games
+Terminal=false
+Categories=Game;

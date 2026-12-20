@@ -1,0 +1,11 @@
+[Unit]
+Description=Proxy between WiVRn and SlimeVR (SlimeVR restarts; Standable link)
+Documentation=file://@REPO@/README.md
+
+[Service]
+ExecStart=/usr/bin/python3 @REPO@/proxy/slimevr-wivrn-proxy.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
