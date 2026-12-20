@@ -18,6 +18,10 @@ find "$STATE" -maxdepth 1 -name 'host-*.log' -mtime +14 -delete
 for _ in $(seq 1 120); do pgrep -x steam >/dev/null && break; sleep 1; done
 pgrep -x steam >/dev/null || echo "standable-host: Steam is not running; Standable's auth will fail (frozen trackers)" >&2
 LOG="$STATE/host-$(date +%Y%m%d-%H%M%S).log"
+STATUS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/standable-host.status"
+# SlimeVR keeps computed trackers "OK" when the real ones are off; this helper tells the host which are lost.
+python3 -I "$REPO/scripts/slimevr-tracker-status.py" >"${LOG%.log}-status.log" 2>&1 &
+STATUS_PID=$!
 echo "standable-host: Standable in $STANDABLE_DIR, log $LOG"
 cd "$STATE"
 env SteamAppId=2370570 VR_OVERRIDE="$EMPTY" \
@@ -25,9 +29,10 @@ env SteamAppId=2370570 VR_OVERRIDE="$EMPTY" \
     STANDABLE_RIGHT_SERIAL="${STANDABLE_RIGHT_SERIAL:-}" \
     "$REPO/host/standable-host" --driver-dir "$STANDABLE_DIR" \
     --pose-socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/standable-host.sock" \
-    --seconds 0 --idle-exit "$IDLE_EXIT" --quiet-poses >"$LOG" 2>&1 &
+    --seconds 0 --idle-exit "$IDLE_EXIT" --quiet-poses --status-file "$STATUS" \
+    --floor-file "$STATE/floor-offset" >"$LOG" 2>&1 &
 HOST=$!
-close_window() { [[ $STANDABLE_GUI == 1 ]] && pkill -x Standable.exe 2>/dev/null; true; }
+close_window() { kill "$STATUS_PID" 2>/dev/null; [[ $STANDABLE_GUI == 1 ]] && pkill -x Standable.exe 2>/dev/null; true; }
 trap 'kill -TERM "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; close_window; exit 0' TERM INT
 if [[ $STANDABLE_GUI == 1 ]]; then
     # The window must start after the driver is up (it connects once at start).

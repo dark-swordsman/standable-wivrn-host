@@ -59,10 +59,12 @@ Link record format (both ways, 40 bytes): `uint64 t_ns | uint8 key | 3 pad | flo
 - While `$XDG_RUNTIME_DIR/slimevr-wivrn-proxy.capture` exists, the proxy appends every frame on both sockets to `~/.local/state/slimevr-wivrn-proxy/captures/<time>-<socket>.cap` (record: 8-byte monotonic ns, direction byte `W`/`S`/`R`, the frame). It stops itself after 15 min or 512 MB.
 - `tools/decode-capture.py summary|dump|poses FILE.cap` decodes them (needs the Python `flatbuffers` package).
 - `tools/capture-to-poses.py PREFIX OUT.poses` turns a capture pair into a pose stream; `tools/play-poses.py OUT.poses | host/standable-host --driver-dir DIR --pose-stdin --csv out.csv` replays a session through Standable without VR. Point `--driver-dir` at a copy of Standable's folder (symlink everything except `saves/`, copy that), because the driver rewrites its saves on start.
+- The host derives linear and angular velocities from successive poses (the pose stream has none; Standable uses them for double tap and seat estimation), and also passes headset/controller poses through `TrackedDevicePoseUpdated`, which Standable hooks ("Calibrate Floor/Bed at Controller" needs that).
+- `--status-file` takes `<key> <0|1>` lines from `scripts/slimevr-tracker-status.py`; lost keys, and keys without a pose for 0.5 s, go to Standable as invalid poses.
 - `tools/slimevr-tracker-list.py` asks a running SlimeVR for its tracker list over its own socket (read-only).
 
 ## Known gaps
 
-- Floor: Standable reads SteamVR's chaperone file for the floor and falls back when it's empty. Set your floor in WiVRn/WayVR before calibrating.
+- Floor: Standable reads SteamVR's chaperone file and moves SteamVR's floor on calibration; neither exists here, so the host applies floor and bed calibration as a shift of input heights (`--floor-file`). Standable's floor state messages (`UsingBED`/`UsingFLOOR`) switch the bed shift on and off.
 - The in-headset overlay of Standable's window isn't supported (xrizer doesn't do overlay apps).
 - Only the Flatpak WiVRn + native SlimeVR layout has been tested.

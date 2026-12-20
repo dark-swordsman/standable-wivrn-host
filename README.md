@@ -18,7 +18,7 @@ Run [Standable: Full Body Estimation](https://store.steampowered.com/app/2370570
 
 What works in testing: VRChat auto-calibration, the in-driver T-pose ("pencil pose") calibration, the settings window, walking/sitting/crouching with Mixed Tracking.
 
-Not done: Standable's in-headset overlay (the window is desktop only; view it through WayVR or similar), anything SteamVR-specific in the settings window, floor detection from SteamVR's chaperone (Standable falls back to its own floor handling).
+Not done: Standable's in-headset overlay (the window is desktop only; view it through WayVR or similar), anything SteamVR-specific in the settings window.
 
 ## How it works (short)
 
@@ -41,7 +41,8 @@ Details, including what was learned about the driver: [docs/how-it-works.md](doc
 - Standable on Steam, switched to the **open-beta** branch (Steam → Standable → Properties → Betas → `open-beta`), started once from Steam with Proton so it has a Proton prefix
 - Proton Experimental installed (for the settings window)
 - Steam running and logged in while you play (Standable authenticates through it)
-- Build tools: `g++`, `make`, Python 3, and the OpenVR headers: `openvr` (Arch), `openvr-devel` (Fedora), `libopenvr-dev` (Debian/Ubuntu)
+- Build tools: `g++`, `make`, Python 3 with the `flatbuffers` and `websockets` packages, and the OpenVR headers: `openvr` (Arch), `openvr-devel` (Fedora), `libopenvr-dev` (Debian/Ubuntu)
+- In SlimeVR: Settings → SteamVR trackers → **Automatic tracker toggling** off, with the waist/chest/knee/foot trackers on. Otherwise SlimeVR removes the trackers when you switch the physical ones off, and VRChat has no trackers left for Standable to drive.
 
 ## Install
 
@@ -90,6 +91,14 @@ If the proxy changed, restart it while WiVRn is stopped, then start WiVRn: `syst
    - If it warns "The SteamVR driver path is missing or incorrect", choose **Ignore**.
    - For the Device Manager and Role Manager pages, enable **"Show device pages without SteamVR"**.
    - Don't start Standable with Steam's Play button (or a launcher entry that goes through Steam): that tries to start SteamVR.
+
+### Floor and bed
+
+Standable's "Calibrate Floor at Controller" and bed mode normally move SteamVR's floor, which doesn't exist here. `standable-host` instead shifts every input height by the calibration and saves it in `~/.local/state/standable-wivrn-host/floor-offset` (metres) for later sessions. Calibrations add up, so after resetting the floor in WiVRn/WayVR just calibrate again with the controller on the floor. To reset: write `0` to the file and `systemctl --user restart standable-host`. Bed mode lowers the inputs by the bed height ("Calibrate Bed at Controller", or `Bed Height` in Standable's settings) while it's on. The host log shows `floor:`/`bed:` lines and a `summary:` line every 2 s.
+
+### Trackers switched off
+
+SlimeVR keeps its hip/chest/knee/foot trackers "OK" even when the physical trackers behind them are off. `scripts/slimevr-tracker-status.py` (started with the host) watches the physical trackers over SlimeVR's WebSocket API and tells the host which body parts are really tracked; the rest reach Standable as lost, so it estimates them, as it does on Windows.
 
 When the VR session ends (no poses for 20 s), `standable-host` exits, closes the window, and systemd restarts it to wait for the next session.
 

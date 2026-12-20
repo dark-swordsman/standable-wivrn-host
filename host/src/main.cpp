@@ -9,6 +9,11 @@
 //   --pose-socket: live mode, connect to slimevr-wivrn-proxy's link socket (same records both ways;
 //     Standable's 8 trackers are sent back as keys 20..27). --seconds 0 = run until stopped.
 //   --idle-exit S: exit when no input pose arrived for S seconds (end of a VR session).
+//   --status-file PATH: per-key tracking status ("<key> <0|1>" lines, scripts/slimevr-tracker-status.py);
+//     a key marked 0, or one without a new pose for 0.5 s, is reported to Standable as lost (invalid pose),
+//     so its fallback (estimation) kicks in. The file is ignored when older than 2 s.
+//   --floor-file PATH: apply Standable's "Calibrate Floor at Controller" as a shift of all input heights
+//     (it would move SteamVR's floor otherwise) and keep it in PATH for the next session.
 //   Env: STANDABLE_DIR (instead of --driver-dir), STANDABLE_HMD_SERIAL / _LEFT_SERIAL / _RIGHT_SERIAL.
 //   --pose-stdin: read 40-byte pose records on stdin (tools/capture-to-poses.py format)
 //     instead of fake poses. --y-offset: added to every input height.
@@ -19,6 +24,7 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -28,6 +34,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
@@ -78,8 +85,12 @@ struct InPose
 {
 	float p[3];
 	float q[4]; // x y z w
-	bool valid = false;
+	bool valid = false;   // ever received
 	uint64_t count = 0;
+	int64_t t_ns = 0;     // steady clock of the last update
+	float v[3] = {0, 0, 0}; // linear velocity (m/s), smoothed from successive poses
+	float w[3] = {0, 0, 0}; // angular velocity (rad/s, world axes)
+	float off = 0;          // height shift applied to p
 };
 static std::mutex g_in_mutex;
 static InPose g_in[32];
@@ -90,8 +101,23 @@ static std::atomic<bool> g_exiting{false};
 static std::atomic<int64_t> g_last_input_ns{0};
 static double g_idle_exit = 0; // seconds without input poses before exiting (0 = never)
 static int g_sock = -1;
-static float g_y_offset = 0;
+static std::atomic<float> g_y_offset{0}; // added to input heights (--y-offset, plus Standable's floor calibration)
+// Bed mode: Standable raises SteamVR's floor to the bed; we lower every input by the bed height instead.
+static std::atomic<float> g_bed_height{0}; // metres above the floor (BedHeight / settings "Bed Height")
+static std::atomic<bool> g_bed_on{false};
+static float total_offset() { return g_y_offset.load() - (g_bed_on.load() ? g_bed_height.load() : 0.0f); }
+static std::string g_floor_file;          // --floor-file: keeps the floor calibration across sessions
 static FILE *g_csv = nullptr;
+static std::string g_status_file;
+static std::atomic<bool> g_lost[32];        // from the status file
+static const int64_t STALE_POSE_NS = 500000000; // no update for this long = lost
+
+// A key's pose is tracking when it has arrived recently and the status file doesn't mark it lost.
+static bool tracking(int key, const InPose &ip)
+{
+	int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+	return ip.valid && now - ip.t_ns < STALE_POSE_NS && !g_lost[key].load();
+}
 // Our devices fed from the stream: device index -> stream key.
 static std::map<uint32_t, int> g_index_key;
 
@@ -150,8 +176,10 @@ static bool stream_pose(int key, TrackedDevicePose_t &out)
 	out = {};
 	if (!ip.valid) return false;
 	quat_to_matrix(ip.q, ip.p, out.mDeviceToAbsoluteTracking);
-	out.eTrackingResult = TrackingResult_Running_OK;
-	out.bPoseIsValid = true;
+	bool ok = tracking(key, ip);
+	for (int i = 0; i < 3; i++) { out.vVelocity.v[i] = ip.v[i]; out.vAngularVelocity.v[i] = ip.w[i]; }
+	out.eTrackingResult = ok ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
+	out.bPoseIsValid = ok;
 	out.bDeviceIsConnected = true;
 	return true;
 }
@@ -191,8 +219,27 @@ static void world_pose(const DriverPose_t &dp, float pos[3], float rot[4])
 	rot[0] = (float)q.x; rot[1] = (float)q.y; rot[2] = (float)q.z; rot[3] = (float)q.w;
 }
 
+// Latest Standable output per link key (20..27), for the periodic summary log.
+static std::mutex g_outsum_mutex;
+static struct { bool valid; float y; int64_t t_ns; } g_outsum[32];
+
+static void note_output(int key, bool valid, float y)
+{
+	if (key < 0 || key >= 32) return;
+	std::lock_guard<std::mutex> lock(g_outsum_mutex);
+	g_outsum[key] = {valid, y, (int64_t)std::chrono::steady_clock::now().time_since_epoch().count()};
+}
+
 static void send_output(const std::string &serial, const DriverPose_t &dp)
 {
+	{
+		int k = output_key(serial);
+		if (k >= 0) {
+			float f[7];
+			world_pose(dp, f, f + 3);
+			note_output(k, dp.poseIsValid, f[1]);
+		}
+	}
 	if (g_pose_socket.empty() || !dp.poseIsValid) return;
 	int key = output_key(serial);
 	if (key < 0) return;
@@ -200,7 +247,7 @@ static void send_output(const std::string &serial, const DriverPose_t &dp)
 	uint64_t t = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	float f[7];
 	world_pose(dp, f, f + 3);
-	f[1] -= g_y_offset; // back into the stream's space
+	f[1] -= total_offset(); // back into the stream's space
 	memcpy(rec, &t, 8);
 	rec[8] = (unsigned char)key;
 	memcpy(rec + 12, f, sizeof f);
@@ -216,10 +263,38 @@ static void store_input(const unsigned char *rec)
 	memcpy(f, rec + 12, sizeof f);
 	std::lock_guard<std::mutex> lock(g_in_mutex);
 	InPose &ip = g_in[key];
-	ip.p[0] = f[0]; ip.p[1] = f[1] + g_y_offset; ip.p[2] = f[2];
+	int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+	float off = total_offset();
+	float np[3] = {f[0], f[1] + off, f[2]};
+	// Velocities: SteamVR drivers report them and Standable uses them (double tap, seat
+	// estimation, prediction); the stream has none, so derive them from successive poses.
+	double dt = (now - ip.t_ns) / 1e9;
+	if (ip.valid && dt > 0.002 && dt < 0.2) {
+		const float a = 0.35f; // smoothing
+		float prev[3] = {ip.p[0], ip.p[1] - ip.off, ip.p[2]}, raw[3] = {f[0], f[1], f[2]};
+		for (int i = 0; i < 3; i++) ip.v[i] += a * ((float)((raw[i] - prev[i]) / dt) - ip.v[i]);
+		// dq = q_new * conj(q_old) -> axis * angle
+		float ax = ip.q[0], ay = ip.q[1], az = ip.q[2], aw = ip.q[3];
+		float bx = f[3], by = f[4], bz = f[5], bw = f[6];
+		float cw = bw * aw + bx * ax + by * ay + bz * az;
+		float cx = -bw * ax + bx * aw - by * az + bz * ay;
+		float cy = -bw * ay + by * aw - bz * ax + bx * az;
+		float cz = -bw * az + bz * aw - bx * ay + by * ax;
+		if (cw < 0) { cw = -cw; cx = -cx; cy = -cy; cz = -cz; }
+		float sn = std::sqrt(cx * cx + cy * cy + cz * cz);
+		float ang = 2 * std::atan2(sn, cw);
+		float k = sn > 1e-6f ? ang / sn / (float)dt : 2.0f / (float)dt;
+		float wn[3] = {cx * k, cy * k, cz * k};
+		for (int i = 0; i < 3; i++) ip.w[i] += a * (wn[i] - ip.w[i]);
+	} else {
+		for (int i = 0; i < 3; i++) ip.v[i] = ip.w[i] = 0;
+	}
+	ip.p[0] = np[0]; ip.p[1] = np[1]; ip.p[2] = np[2];
+	ip.off = off;
 	ip.q[0] = f[3]; ip.q[1] = f[4]; ip.q[2] = f[5]; ip.q[3] = f[6];
 	ip.valid = true;
 	ip.count++;
+	ip.t_ns = now;
 	g_last_input_ns = std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
@@ -268,6 +343,27 @@ static void socket_loop()
 		}
 		logf("pose socket: disconnected");
 		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	}
+}
+
+static void status_loop()
+{
+	bool had[32] = {};
+	while (!g_exiting) {
+		bool lost[32] = {};
+		struct stat st{};
+		if (stat(g_status_file.c_str(), &st) == 0 && time(nullptr) - st.st_mtime <= 2) {
+			std::ifstream f(g_status_file);
+			int key, ok;
+			while (f >> key >> ok)
+				if (key >= 0 && key < 32) lost[key] = !ok;
+		}
+		for (int k = 0; k < 32; k++) {
+			if (lost[k] != had[k]) logf("status: key %d %s", k, lost[k] ? "lost (SlimeVR tracker off)" : "tracking again");
+			had[k] = lost[k];
+			g_lost[k] = lost[k];
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 }
 
@@ -469,18 +565,22 @@ public:
 class Properties final : public IVRProperties
 {
 public:
+	// Each (container, property) read is logged once: Standable polls some every frame (1 GB of log in 2 h).
+	std::map<std::pair<PropertyContainerHandle_t, int>, bool> logged;
 	ETrackedPropertyError ReadPropertyBatch(PropertyContainerHandle_t h, PropertyRead_t *batch, uint32_t n) override
 	{
 		std::lock_guard<std::mutex> lock(g_dev_mutex);
 		auto &store = g_props[h];
 		for (uint32_t i = 0; i < n; i++) {
 			PropertyRead_t &r = batch[i];
+			bool first = !logged[{h, (int)r.prop}];
+			logged[{h, (int)r.prop}] = true;
 			auto it = store.find(r.prop);
 			if (it == store.end()) {
 				r.eError = TrackedProp_UnknownProperty;
 				r.unTag = k_unInvalidPropertyTag;
 				r.unRequiredBufferSize = 0;
-				logf("Props.Read container=%llu prop=%d -> unknown", (unsigned long long)h, r.prop);
+				if (first) logf("Props.Read container=%llu prop=%d -> unknown", (unsigned long long)h, r.prop);
 				continue;
 			}
 			const PropValue &pv = it->second;
@@ -492,7 +592,7 @@ public:
 				memcpy(r.pvBuffer, pv.data.data(), pv.data.size());
 				r.eError = TrackedProp_Success;
 			}
-			logf("Props.Read container=%llu prop=%d -> %s", (unsigned long long)h, r.prop, prop_value_str(pv).c_str());
+			if (first) logf("Props.Read container=%llu prop=%d -> %s", (unsigned long long)h, r.prop, prop_value_str(pv).c_str());
 		}
 		return TrackedProp_Success;
 	}
@@ -519,7 +619,11 @@ public:
 	const char *GetPropErrorNameFromEnum(ETrackedPropertyError e) override { return e == TrackedProp_Success ? "Success" : "Error"; }
 	PropertyContainerHandle_t TrackedDeviceToPropertyContainer(TrackedDeviceIndex_t idx) override
 	{
-		logf("Props.TrackedDeviceToPropertyContainer %u", idx);
+		static bool seen[k_unMaxTrackedDeviceCount];
+		if (idx < k_unMaxTrackedDeviceCount && !seen[idx]) {
+			seen[idx] = true;
+			logf("Props.TrackedDeviceToPropertyContainer %u", idx);
+		}
 		return container_of(idx);
 	}
 };
@@ -532,6 +636,46 @@ public:
 		std::string m = s(msg);
 		while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.pop_back();
 		logf("driver log: %s", m.c_str());
+		// "Calibrate Floor at Controller": Standable measures the floor from the controller
+		// in our (already shifted) space and would apply it by moving SteamVR's floor, which
+		// doesn't exist here. Apply it ourselves by shifting every input height instead; the
+		// value is relative to the current shift, so it accumulates (a re-calibration reads ~0).
+		if (m.find("Sent: UsingBED") != std::string::npos && !g_bed_on.load()) {
+			g_bed_on = true;
+			logf("bed: on, input heights lowered by the bed height %.2f m", g_bed_height.load());
+		} else if (m.find("Sent: UsingFLOOR") != std::string::npos && g_bed_on.load()) {
+			g_bed_on = false;
+			logf("bed: off");
+		}
+		static const std::string btag = "Sent: BedHeight\n";
+		auto bat = m.find(btag);
+		if (bat != std::string::npos) {
+			// measured from the controller in our space: relative to the bed while bed mode is on
+			double cm = atof(m.c_str() + bat + btag.size());
+			float h = (float)(cm / 100.0) + (g_bed_on.load() ? g_bed_height.load() : 0.0f);
+			if (h > 0.05f && h < 1.5f) {
+				g_bed_height = h;
+				logf("bed: height %.2f m", h);
+			} else {
+				logf("bed: ignoring implausible height %.2f m", h);
+			}
+		}
+		static const std::string tag = "Sent: FloorOffset\n";
+		auto at = m.find(tag);
+		if (at != std::string::npos && !g_floor_file.empty()) {
+			double cm = atof(m.c_str() + at + tag.size());
+			if (std::fabs(cm) > 150) {
+				logf("floor: ignoring implausible offset %.1f cm", cm);
+			} else {
+				float total = g_y_offset.load() + (float)(cm / 100.0);
+				g_y_offset = total;
+				if (FILE *f = fopen(g_floor_file.c_str(), "w")) {
+					fprintf(f, "%.4f\n", total);
+					fclose(f);
+				}
+				logf("floor: calibrated %.1f cm, input heights now shifted by %.3f m (saved to %s)", cm, total, g_floor_file.c_str());
+			}
+		}
 	}
 };
 
@@ -687,14 +831,34 @@ int main(int argc, char **argv)
 		else if (a == "--pose-socket" && i + 1 < argc) { g_pose_socket = argv[++i]; g_pose_stdin = true; }
 		else if (a == "--y-offset" && i + 1 < argc) g_y_offset = (float)atof(argv[++i]);
 		else if (a == "--idle-exit" && i + 1 < argc) g_idle_exit = atof(argv[++i]);
+		else if (a == "--status-file" && i + 1 < argc) g_status_file = argv[++i];
+		else if (a == "--floor-file" && i + 1 < argc) g_floor_file = argv[++i];
 		else if (a == "--csv" && i + 1 < argc) {
 			g_csv = fopen(argv[++i], "w");
 			if (g_csv) fprintf(g_csv, "t,index,serial,valid,px,py,pz,qw,qx,qy,qz\n");
 		}
 		else {
-			fprintf(stderr, "usage: %s [--driver-dir DIR] [--seconds N] [--quiet-poses] [--pose-stdin | --pose-socket PATH] [--y-offset M] [--idle-exit S] [--csv FILE]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--driver-dir DIR] [--seconds N] [--quiet-poses] [--pose-stdin | --pose-socket PATH] [--y-offset M] [--idle-exit S] [--status-file PATH] [--floor-file PATH] [--csv FILE]\n", argv[0]);
 			return 2;
 		}
+	}
+	if (!g_floor_file.empty()) {
+		if (FILE *f = fopen(g_floor_file.c_str(), "r")) {
+			float v = 0;
+			if (fscanf(f, "%f", &v) == 1 && std::fabs(v) < 1.5f) g_y_offset = g_y_offset.load() + v;
+			fclose(f);
+		}
+		logf("floor: input heights shifted by %.3f m (%s)", g_y_offset.load(), g_floor_file.c_str());
+	}
+	{
+		std::ifstream f(g_driver_dir + "/saves/settings.json");
+		std::string js((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		auto at = js.find("\"Bed Height\":");
+		if (at != std::string::npos) {
+			float h = (float)atof(js.c_str() + at + 13) / 100.0f;
+			if (h > 0.05f && h < 1.5f) g_bed_height = h;
+		}
+		logf("bed: height %.2f m from settings", g_bed_height.load());
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -743,6 +907,7 @@ int main(int argc, char **argv)
 			g_index_key[i] = sl.key;
 			logf("input device %u \"%s\" <- stream key %d", i, sl.serial, sl.key);
 		}
+		if (!g_status_file.empty()) std::thread(status_loop).detach();
 		if (!g_pose_socket.empty()) {
 			std::thread(socket_loop).detach();
 		} else {
@@ -816,8 +981,9 @@ int main(int argc, char **argv)
 		if (g_pose_stdin) {
 			// Volatile pointer: forces a real virtual call, so the driver's vtable detour sees it.
 			IVRServerDriverHost *volatile hostp = &g_host;
+			// Headset and controllers too: Standable reads devices through its hook on this call
+			// (getDriverPoseFromID), e.g. "Calibrate Floor/Bed at Controller" needs a controller there.
 			for (auto &ik : g_index_key) {
-				if (ik.first < 3) continue;
 				InPose ip;
 				{
 					std::lock_guard<std::mutex> lock(g_in_mutex);
@@ -828,13 +994,37 @@ int main(int argc, char **argv)
 				dp.qWorldFromDriverRotation.w = dp.qDriverFromHeadRotation.w = 1;
 				dp.vecPosition[0] = ip.p[0]; dp.vecPosition[1] = ip.p[1]; dp.vecPosition[2] = ip.p[2];
 				dp.qRotation.w = ip.q[3]; dp.qRotation.x = ip.q[0]; dp.qRotation.y = ip.q[1]; dp.qRotation.z = ip.q[2];
-				dp.poseIsValid = dp.deviceIsConnected = true;
-				dp.result = TrackingResult_Running_OK;
+				bool ok = tracking(ik.second, ip);
+				for (int i = 0; i < 3; i++) { dp.vecVelocity[i] = ip.v[i]; dp.vecAngularVelocity[i] = ip.w[i]; }
+				dp.deviceIsConnected = true;
+				dp.poseIsValid = ok;
+				dp.result = ok ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
 				hostp->TrackedDevicePoseUpdated(ik.first, dp, sizeof dp);
 			}
 		}
 		provider->RunFrame();
 		frames++;
+		if (g_pose_stdin && frames % 180 == 0) {
+			// every ~2 s: headset height, lost inputs, Standable outputs (valid, height, age)
+			char buf[1024];
+			int n = 0;
+			{
+				std::lock_guard<std::mutex> lock(g_in_mutex);
+				n += snprintf(buf + n, sizeof buf - n, "summary: hmd y=%.2f v=(%.2f %.2f %.2f) right v=(%.2f %.2f %.2f) lost=[", g_in[0].p[1],
+				              g_in[0].v[0], g_in[0].v[1], g_in[0].v[2], g_in[2].v[0], g_in[2].v[1], g_in[2].v[2]);
+				for (int k = 10; k < 18; k++)
+					if (!tracking(k, g_in[k])) n += snprintf(buf + n, sizeof buf - n, "%d ", k);
+			}
+			n += snprintf(buf + n, sizeof buf - n, "] out:");
+			int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+			std::lock_guard<std::mutex> lock(g_outsum_mutex);
+			for (int k = 20; k < 28; k++) {
+				auto &o = g_outsum[k];
+				if (!o.t_ns) n += snprintf(buf + n, sizeof buf - n, " %d:none", k);
+				else n += snprintf(buf + n, sizeof buf - n, " %d:%s%.2f/%.1fs", k, o.valid ? "" : "INVALID", o.y, (now - o.t_ns) / 1e9);
+			}
+			logf("%s", buf);
+		}
 		if (g_pose_stdin && g_idle_exit > 0) {
 			int64_t last = g_last_input_ns.load();
 			double idle = (std::chrono::steady_clock::now().time_since_epoch().count() - last) / 1e9;
